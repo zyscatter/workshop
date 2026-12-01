@@ -16,7 +16,6 @@ namespace {
 constexpr double pi = 3.141592653589793;
 constexpr double beltTop = 1.48;
 constexpr double boxHeight = 1.00;
-constexpr double boxHalfWidth = 0.44;
 constexpr double cylinderHeight = 1.14;
 constexpr double aimY = 0.95;
 constexpr double eyeDistance = 25.0;
@@ -165,9 +164,7 @@ void drawConveyor() {
     }
 }
 
-void drawCarton(double x) {
-    glPushMatrix();
-    glTranslated(x,beltTop,0);
+void drawCarton() {
     cuboid(-boxHalfLength,0,-boxHalfWidth,boxHalfLength,boxHeight,boxHalfWidth,carton);
     flatRect(-.085,-boxHalfWidth,.085,boxHalfWidth,boxHeight+.002,tape);
     const double front = boxHalfWidth+.002;
@@ -180,7 +177,6 @@ void drawCarton(double x) {
         const double lineWidth = (i % 3 == 0) ? .020 : .011;
         cuboid(lineX,.30,front+.003,lineX+lineWidth,.396,front+.004,charcoal);
     }
-    glPopMatrix();
 }
 
 void drawCylinderBand(double y0, double y1, Color color) {
@@ -193,9 +189,7 @@ void drawCylinderBand(double y0, double y1, Color color) {
     glEnd();
 }
 
-void drawCylinder(double x) {
-    glPushMatrix();
-    glTranslated(x, beltTop, 0);
+void drawCylinder() {
     constexpr double rimHeight = 0.055;
     drawCylinderBand(0, rimHeight, cylinderRim);
     drawCylinderBand(rimHeight, cylinderHeight - rimHeight, cylinderBody);
@@ -207,13 +201,12 @@ void drawCylinder(double x) {
         glVertex3d(cylinderRadius * p.x, cylinderHeight, cylinderRadius * p.z);
     }
     glEnd();
-    glPopMatrix();
 }
 
-void drawCartonSelection(double x) {
+void drawCartonSelection() {
     constexpr double gap = 0.018;
-    const double x0 = x-boxHalfLength-gap, x1 = x+boxHalfLength+gap;
-    const double y0 = beltTop+.010, y1 = beltTop+boxHeight+gap;
+    const double x0 = -boxHalfLength-gap, x1 = boxHalfLength+gap;
+    const double y0 = .010, y1 = boxHeight+gap;
     const double z1 = boxHalfWidth+gap;
     for (double y : {y0, y1}) {
         glBegin(GL_LINE_LOOP);
@@ -229,22 +222,38 @@ void drawCartonSelection(double x) {
     glEnd();
 }
 
-void drawCylinderSelection(double x) {
+// OpenGL 的模型矩阵为 T * R * S，顶点先沿自身 X 缩放，再绕竖轴转动。
+void applyPieceTransform(const Workpiece& piece) {
+    glTranslated(piece.currentX, beltTop, 0);
+    glRotated(piece.angleDegrees, 0, 1, 0);
+    glScaled(piece.lengthScale, 1, 1);
+}
+
+// 将世界向量逆旋转并逆缩放。向量没有平移项。
+Vec3 toLocalVector(const Vec3& world, const Workpiece& piece) {
+    const YRotation r = yRotation(piece.angleDegrees);
+    return {(r.cosine * world[0] - r.sine * world[2]) / piece.lengthScale,
+            world[1], r.sine * world[0] + r.cosine * world[2]};
+}
+
+void drawCylinderSelection(const Workpiece& piece) {
     constexpr double gap = 0.012;
     const double radius = cylinderRadius + gap;
-    const double bottom = beltTop + gap, top = beltTop + cylinderHeight + gap;
+    const double bottom = gap, top = cylinderHeight + gap;
     for (double y : {bottom, top}) {
         glBegin(GL_LINE_STRIP);
         for (const CirclePoint& p : cylinderCircle) {
-            glVertex3d(x + radius * p.x, y, radius * p.z);
+            glVertex3d(radius * p.x, y, radius * p.z);
         }
         glEnd();
     }
-    // 与视线相切的两条母线就是当前视角下圆柱的左右轮廓。
+    // 在原始圆里，切点半径正交于局部视线。变换后这两条母线仍与椭圆相切。
+    const Vec3 localEye = toLocalVector(camera.eye, piece);
+    const double horizontal = std::hypot(localEye[0], localEye[2]);
     glBegin(GL_LINES);
     for (int side : {-1, 1}) {
-        const double edgeX = x + side * radius * camera.right[0];
-        const double edgeZ = side * radius * camera.right[2];
+        const double edgeX = side * radius * localEye[2] / horizontal;
+        const double edgeZ = -side * radius * localEye[0] / horizontal;
         glVertex3d(edgeX, bottom, edgeZ);
         glVertex3d(edgeX, top, edgeZ);
     }
@@ -252,35 +261,53 @@ void drawCylinderSelection(double x) {
 }
 
 constexpr double miss = std::numeric_limits<double>::infinity();
+constexpr double hitTolerance = 1e-11;
 
-double cartonHitDistance(const Vec3& origin, double x) {
-    const Vec3 low{x - boxHalfLength, beltTop, -boxHalfWidth};
-    const Vec3 high{x + boxHalfLength, beltTop + boxHeight, boxHalfWidth};
-    double entry = 0, exit = miss;
-    // 固定相机的三个 eye 分量为正，射线沿 -eye 前进。
-    for (int axis = 0; axis < 3; ++axis) {
-        entry = std::max(entry, (origin[axis] - high[axis]) / camera.eye[axis]);
-        exit = std::min(exit, (origin[axis] - low[axis]) / camera.eye[axis]);
+struct Ray { Vec3 origin, direction; };
+
+// 将 [entry, exit] 与两平行面之间的射线区间取交。
+bool clipSlab(double origin, double direction, double low, double high,
+              double& entry, double& exit) {
+    if (std::abs(direction) < hitTolerance) {
+        return origin >= low - hitTolerance && origin <= high + hitTolerance;
     }
-    return entry <= exit ? entry : miss;
+    const double a = (low - origin) / direction, b = (high - origin) / direction;
+    entry = std::max(entry, std::min(a, b));
+    exit = std::min(exit, std::max(a, b));
+    return entry <= exit + hitTolerance;
 }
 
-double cylinderHitDistance(const Vec3& origin, double x) {
-    const double ox = origin[0] - x, oz = origin[2];
-    const double ex = camera.eye[0], ez = camera.eye[2];
-    // 水平截面圆内的区间由 (ox - t*ex)^2 + (oz - t*ez)^2 <= r^2 得到。
-    const double a = ex * ex + ez * ez;
-    const double b = ox * ex + oz * ez;
-    const double c = ox * ox + oz * oz - cylinderRadius * cylinderRadius;
-    const double discriminant = b * b - a * c;
-    if (discriminant < 0) return miss;
-    const double root = std::sqrt(discriminant);
-    const double enterSide = (b - root) / a, leaveSide = (b + root) / a;
-    // 与上下端盖之间的高度区间取交；首个交点可能落在侧壁，也可能落在顶面。
-    const double enterTop = (origin[1] - beltTop - cylinderHeight) / camera.eye[1];
-    const double leaveBottom = (origin[1] - beltTop) / camera.eye[1];
-    const double entry = std::max({0.0, enterSide, enterTop});
-    return entry <= std::min(leaveSide, leaveBottom) ? entry : miss;
+double cartonHitDistance(const Ray& ray) {
+    const Vec3 low{-boxHalfLength, 0, -boxHalfWidth};
+    const Vec3 high{boxHalfLength, boxHeight, boxHalfWidth};
+    double entry = 0, exit = miss;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!clipSlab(ray.origin[axis], ray.direction[axis], low[axis], high[axis], entry, exit)) {
+            return miss;
+        }
+    }
+    return entry;
+}
+
+double cylinderHitDistance(const Ray& ray) {
+    double entry = 0, exit = miss;
+    if (!clipSlab(ray.origin[1], ray.direction[1], 0, cylinderHeight, entry, exit)) return miss;
+    const double ox = ray.origin[0], oz = ray.origin[2];
+    const double dx = ray.direction[0], dz = ray.direction[2];
+    const double a = dx * dx + dz * dz;
+    const double radius2 = cylinderRadius * cylinderRadius;
+    if (a < hitTolerance * hitTolerance) {
+        return ox * ox + oz * oz <= radius2 + hitTolerance ? entry : miss;
+    }
+    // 将圆心投影到水平射线，再分别向两边取半弦。叉积给出射线与圆心的距离。
+    const double cross = ox * dz - oz * dx;
+    const double discriminant = a * radius2 - cross * cross;
+    if (discriminant < -a * hitTolerance) return miss;
+    const double middle = -(ox * dx + oz * dz) / a;
+    const double halfChord = std::sqrt(std::max(0.0, discriminant)) / a;
+    entry = std::max(entry, middle - halfChord);
+    exit = std::min(exit, middle + halfChord);
+    return entry <= exit + hitTolerance ? entry : miss;
 }
 
 }  // namespace
@@ -311,15 +338,21 @@ void drawScene(int width, int height, const Simulation& simulation, std::optiona
     drawFloor();
     drawConveyor();
     for (const Workpiece& piece : simulation.pieces) {
-        if (piece.shape == Shape::Carton) drawCarton(piece.currentX);
-        else drawCylinder(piece.currentX);
+        glPushMatrix();
+        applyPieceTransform(piece);
+        if (piece.shape == Shape::Carton) drawCarton();
+        else drawCylinder();
+        glPopMatrix();
     }
     const Workpiece* active = selected ? simulation.findPiece(*selected) : nullptr;
     if (active) {
         tint(selectionColor);
         glLineWidth(3);
-        if (active->shape == Shape::Carton) drawCartonSelection(active->currentX);
-        else drawCylinderSelection(active->currentX);
+        glPushMatrix();
+        applyPieceTransform(*active);
+        if (active->shape == Shape::Carton) drawCartonSelection();
+        else drawCylinderSelection(*active);
+        glPopMatrix();
         glLineWidth(1);
     }
 }
@@ -337,11 +370,15 @@ std::optional<PieceId> pickWorkpiece(int width, int height, int mouseX, int mous
     }
     std::optional<PieceId> closest;
     double nearest = miss;
+    const Vec3 direction{-camera.eye[0], -camera.eye[1], -camera.eye[2]};
     for (const Workpiece& piece : simulation.pieces) {
+        const Vec3 relativeOrigin{origin[0] - piece.currentX, origin[1] - beltTop, origin[2]};
+        // 局部方向保留缩放后的长度，交点参数仍是原世界射线上的距离，可跨工件比较。
+        const Ray ray{toLocalVector(relativeOrigin, piece), toLocalVector(direction, piece)};
         const double distance = piece.shape == Shape::Carton
-            ? cartonHitDistance(origin, piece.currentX) : cylinderHitDistance(origin, piece.currentX);
-        // 与绘制时的 GL_LESS 相同：两个工件完全重合时保留先遇到的编号。
-        if (distance < nearest) {
+            ? cartonHitDistance(ray) : cylinderHitDistance(ray);
+        // 与 GL_LESS 的先绘制者约定一致，消去等深表面逆变换带来的数值尾差。
+        if (distance < nearest - hitTolerance) {
             closest = piece.id;
             nearest = distance;
         }

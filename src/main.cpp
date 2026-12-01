@@ -17,6 +17,7 @@ using Clock = std::chrono::steady_clock;
 using workshop::Mode;
 using workshop::PieceId;
 using workshop::Shape;
+using workshop::TransformResult;
 using workshop::editStep;
 
 constexpr wchar_t mainClass[] = L"WorkshopWindow";
@@ -28,7 +29,8 @@ constexpr COLORREF accent = RGB(16, 98, 89);
 
 workshop::Simulation simulation;
 std::optional<PieceId> selected;
-bool addFailed = false;
+enum class EditNotice { None, BeltFull, OutsideBelt };
+EditNotice editNotice = EditNotice::None;
 Clock::time_point lastTick;
 int dpi = 96;
 
@@ -71,11 +73,13 @@ void refreshDisplay() {
     const wchar_t* state;
     const wchar_t* hint;
     if (simulation.mode == Mode::Editing) {
-        state = addFailed ? L"带面空间不足，无法添加" : L"编辑中";
+        state = L"编辑中";
+        if (editNotice == EditNotice::BeltFull) state = L"带面空间不足，无法添加";
+        if (editNotice == EditNotice::OutsideBelt) state = L"超出带端，无法变形";
         if (simulation.pieces.empty()) {
             hint = L"1  添加纸箱      2  添加圆柱";
         } else if (active) {
-            hint = L"1  添加纸箱      2  添加圆柱      ← →  调整起点      Delete  删除      空格  运行";
+            hint = L"← → 移动    ↑ ↓ 长度    Q / E 旋转    1 纸箱    2 圆柱    Delete 删除    空格 运行";
         } else {
             hint = L"单击工件选中      1  添加纸箱      2  添加圆柱      空格  运行";
         }
@@ -93,8 +97,9 @@ void refreshDisplay() {
     wchar_t positions[96];
     if (active) {
         const wchar_t* name = active->shape == Shape::Carton ? L"纸箱" : L"圆柱";
-        std::swprintf(positions, 96, L"%ls #%u     起点  %.2f     当前位置  %.2f",
-                      name, active->id, active->startX, active->currentX);
+        std::swprintf(positions, 96, L"%ls #%u     起点  %.2f     当前位置  %.2f     角度  %d°     长度  %.2f×",
+                      name, active->id, active->startX, active->currentX,
+                      active->angleDegrees, active->lengthScale);
         positionText = positions;
     }
     setLabel(ui.state, ui.previousState, state);
@@ -204,7 +209,7 @@ void advanceToNow() {
 }
 
 void handleKey(WPARAM key, bool repeated) {
-    bool noSpace = false;
+    EditNotice nextNotice = EditNotice::None;
     if (key == VK_SPACE && !repeated) {
         advanceToNow();
         simulation.toggleRun();
@@ -214,6 +219,17 @@ void handleKey(WPARAM key, bool repeated) {
         if (simulation.mode != Mode::Editing) return;
         if (selected && (key == VK_LEFT || key == VK_RIGHT)) {
             simulation.adjustStart(*selected, key == VK_RIGHT ? editStep : -editStep);
+        } else if (selected && (key == VK_UP || key == VK_DOWN || key == 'Q' || key == 'E')) {
+            int scaleSteps = 0, angleSteps = 0;
+            switch (key) {
+                case VK_UP:   scaleSteps = 1; break;
+                case VK_DOWN: scaleSteps = -1; break;
+                case 'Q':     angleSteps = -1; break;
+                case 'E':     angleSteps = 1; break;
+            }
+            if (simulation.transformPiece(*selected, scaleSteps, angleSteps) == TransformResult::OutOfBounds) {
+                nextNotice = EditNotice::OutsideBelt;
+            }
         } else if (key == VK_DELETE && selected && !repeated) {
             if (simulation.removePiece(*selected)) selected.reset();
         } else {
@@ -222,10 +238,10 @@ void handleKey(WPARAM key, bool repeated) {
             if (repeated || (!addCarton && !addCylinder)) return;
             const auto added = simulation.addPiece(addCarton ? Shape::Carton : Shape::Cylinder);
             if (added) selected = added;
-            else noSpace = true;
+            else nextNotice = EditNotice::BeltFull;
         }
     }
-    addFailed = noSpace;
+    editNotice = nextNotice;
     refreshDisplay();
 }
 
@@ -254,7 +270,7 @@ LRESULT CALLBACK viewportProc(HWND view, UINT message, WPARAM wParam, LPARAM lPa
     case WM_LBUTTONDOWN:
         SetFocus(GetParent(view));
         GetClientRect(view, &client);
-        addFailed = false;
+        editNotice = EditNotice::None;
         selected = workshop::pickWorkpiece(client.right, client.bottom,
                                            GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), simulation);
         refreshDisplay();
@@ -349,7 +365,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     const int width = std::min(px(1040), static_cast<int>(workArea.right - workArea.left));
     const int height = std::min(px(690), static_cast<int>(workArea.bottom - workArea.top));
-    HWND window = CreateWindowExW(0, mainClass, L"车间模拟 · 第三步",
+    HWND window = CreateWindowExW(0, mainClass, L"车间模拟 · 第四步",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         workArea.left + (workArea.right - workArea.left - width) / 2,
         workArea.top + (workArea.bottom - workArea.top - height) / 2,

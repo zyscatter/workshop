@@ -23,6 +23,9 @@ set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
 call :testStep 3 src\scene.cpp -lopengl32
 set "result=%errorlevel%"
+if not "%result%"=="0" goto finish
+call :testStep 4 src\scene.cpp -lopengl32
+set "result=%errorlevel%"
 
 :finish
 popd
