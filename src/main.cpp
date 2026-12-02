@@ -681,7 +681,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     const int width = std::min(px(1040), static_cast<int>(workArea.right - workArea.left));
     const int height = std::min(px(690), static_cast<int>(workArea.bottom - workArea.top));
-    HWND window = CreateWindowExW(0, mainClass, L"车间模拟 · 第七步",
+    HWND window = CreateWindowExW(0, mainClass, L"车间模拟 · 第八步",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         workArea.left + (workArea.right - workArea.left - width) / 2,
         workArea.top + (workArea.bottom - workArea.top - height) / 2,

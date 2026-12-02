@@ -18,7 +18,7 @@ if not exist "build\" goto finish
 call :testStep 1
 set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
-set "scene=src\scene.cpp src\texture.cpp -lopengl32 -lgdi32"
+set "scene=src\scene.cpp src\shadow.cpp src\texture.cpp -lopengl32 -lgdi32"
 call :testStep 2 "%scene%"
 set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
@@ -35,6 +35,9 @@ call :testStep 6 "src\tests\step6_model.cpp src\tests\step6_obj.cpp src\tests\st
 set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
 call :testStep 7 "src\tests\step7_scene.cpp src\tests\step7_texture.cpp src\tests\step7_bmp.cpp src\viewport_bmp.cpp src\obj.cpp %scene%"
+set "result=%errorlevel%"
+if not "%result%"=="0" goto finish
+call :testStep 8 "src\tests\step8_geometry.cpp src\tests\step8_scene.cpp src\viewport_bmp.cpp src\obj.cpp %scene%"
 set "result=%errorlevel%"
 
 :finish

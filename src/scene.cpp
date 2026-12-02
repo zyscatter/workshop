@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "shadow.h"
 #include "texture.h"
 
 #ifndef NOMINMAX
@@ -16,7 +17,7 @@ namespace workshop {
 namespace {
 
 constexpr double pi = 3.141592653589793;
-constexpr double beltTop = 1.48;
+constexpr double beltTop = beltSurfaceY;
 constexpr double beltArrowY = beltTop + .006;
 constexpr double axleHalfWidth = .823;
 constexpr double boxHeight = 1.00;
@@ -221,6 +222,22 @@ void roller(double x, double y, double radius, double halfWidth, Color body, Col
     }
 }
 
+void drawBeltMarkings() {
+    for (int i = -7; i <= 7; ++i) {
+        const double x = i * .63;
+        flatRect(x,-.69,x+.012,.69,beltTop+.002, {82,97,103});
+    }
+    tint({150,186,182});
+    glNormal3d(0,1,0);
+    for (double x : {-3.9, -1.95, 0.0, 1.95, 3.9}) {
+        glBegin(GL_QUAD_STRIP);
+        glVertex3d(x-.15,beltArrowY,-.24); glVertex3d(x-.05,beltArrowY,-.24);
+        glVertex3d(x+.07,beltArrowY,0);    glVertex3d(x+.17,beltArrowY,0);
+        glVertex3d(x-.15,beltArrowY,.24);  glVertex3d(x-.05,beltArrowY,.24);
+        glEnd();
+    }
+}
+
 void drawConveyor() {
     for (double x : {-4.15, 0.0, 4.15}) {
         for (double z : {-0.59, 0.59}) {
@@ -231,30 +248,102 @@ void drawConveyor() {
     }
     cuboid(-4.21,.32,.54,4.21,.43,.64,steel);
     cuboid(-4.21,.32,-.64,4.21,.43,-.54,steel);
-    constexpr double radius = 0.18, end = beltHalfLength - radius;
+    constexpr double end = beltSurfaceHalfX, radius = beltHalfLength - end;
     for (double x : {-end, end}) {
         roller(x,beltTop-radius,radius,.72,rubber,steel);
         roller(x,beltTop-radius,.083,axleHalfWidth,steel,charcoal);
     }
-    cuboid(-end,beltTop-2*radius,-.72,end,beltTop,.72,rubber);
+    cuboid(-end,beltTop-2*radius,-beltSurfaceHalfZ,end,beltTop,beltSurfaceHalfZ,rubber);
     for (double z : {-.77, .77}) {
         cuboid(-end,1.02,z-.045,end,1.36,z+.045,frame);
         cuboid(-end,1.36,z-.045,end,1.405,z+.045,steel);
     }
-    for (int i = -7; i <= 7; ++i) {
-        const double x = i * .63;
-        flatRect(x,-.69,x+.012,.69,beltTop+.002, {82,97,103});
+    drawBeltMarkings();
+}
+
+// 投影均为已裁切的凸多边形。一行穿过凸多边形只得到一个区间，重复覆盖仍是 255。
+void fillShadowMask(const ShadowPolygon& polygon, int width, int height, std::vector<GLubyte>& mask) {
+    if (polygon.size() < 3) return;
+    const auto toRow = [height](double z) {
+        return std::clamp(static_cast<int>(std::ceil((z / (2*beltSurfaceHalfZ) + .5)*height - .5)),
+                          0, height);
+    };
+    const auto toColumn = [width](double x) {
+        return std::clamp(static_cast<int>(std::ceil((x / (2*beltSurfaceHalfX) + .5)*width - .5)),
+                          0, width);
+    };
+    const auto zBounds = std::minmax_element(polygon.begin(), polygon.end(),
+        [](const ShadowPoint& a, const ShadowPoint& b) { return a[1] < b[1]; });
+    const int lastRow = toRow((*zBounds.second)[1]);
+    for (int row = toRow((*zBounds.first)[1]); row < lastRow; ++row) {
+        const double z = ((row + .5) / height - .5) * 2*beltSurfaceHalfZ;
+        double left = beltSurfaceHalfX, right = -beltSurfaceHalfX;
+        ShadowPoint previous = polygon.back();
+        for (const auto& next : polygon) {
+            if ((previous[1] > z) != (next[1] > z)) {
+                const double t = (z - previous[1]) / (next[1] - previous[1]);
+                const double x = previous[0] + t * (next[0] - previous[0]);
+                left = std::min(left, x);
+                right = std::max(right, x);
+            }
+            previous = next;
+        }
+        if (left < right) {
+            const auto start = mask.begin() + row*width;
+            std::fill(start + toColumn(left), start + toColumn(right), GLubyte{255});
+        }
     }
-    // 所有箭头朝世界坐标 +X，与模拟前进方向相同。
-    for (double x : {-3.9, -1.95, 0.0, 1.95, 3.9}) {
-        tint({150,186,182});
-        glNormal3d(0,1,0);
-        glBegin(GL_QUAD_STRIP);
-        glVertex3d(x-.15,beltArrowY,-.24); glVertex3d(x-.05,beltArrowY,-.24);
-        glVertex3d(x+.07,beltArrowY,0);    glVertex3d(x+.17,beltArrowY,0);
-        glVertex3d(x-.15,beltArrowY,.24);  glVertex3d(x-.05,beltArrowY,.24);
-        glEnd();
+}
+
+void drawBeltShadows(const Simulation& simulation, const Light& light) {
+    const auto polygons = beltShadowPolygons(simulation, light);
+    if (polygons.empty()) return;
+    GLint maximum = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
+    const int width = std::min(1024, maximum), height = std::min(256, maximum);
+    if (width <= 0 || height <= 0) return;
+    std::vector<GLubyte> mask(width * height, 0);
+    for (const auto& polygon : polygons) fillShadowMask(polygon, width, height, mask);
+
+    glPushAttrib(GL_TEXTURE_BIT | GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // 1、2 是逐件的条纹和棋盘；3 专用于当前上下文的带面覆盖图。
+    constexpr GLuint shadowTexture = 3;
+    const bool allocated = glIsTexture(shadowTexture) == GL_TRUE;
+    glBindTexture(GL_TEXTURE_2D, shadowTexture);
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    if (allocated) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_ALPHA, GL_UNSIGNED_BYTE, mask.data());
+    } else {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, width, height, 0, GL_ALPHA, GL_UNSIGNED_BYTE, mask.data());
     }
+    glPopClientAttrib();
+    const GLdouble s[]{1/(2*beltSurfaceHalfX), 0, 0, .5};
+    const GLdouble t[]{0, 0, 1/(2*beltSurfaceHalfZ), .5};
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+    glTexGendv(GL_S, GL_OBJECT_PLANE, s);
+    glTexGendv(GL_T, GL_OBJECT_PLANE, t);
+    glEnable(GL_TEXTURE_GEN_S);
+    glEnable(GL_TEXTURE_GEN_T);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, .5f);
+    // 只有遮住的带面与标记重画一次。关闭点光源，保留环境光与各自的底色。
+    glDisable(GL_LIGHT0);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    flatRect(-beltSurfaceHalfX,-beltSurfaceHalfZ,beltSurfaceHalfX,beltSurfaceHalfZ,beltTop,rubber);
+    drawBeltMarkings();
+    glPopAttrib();
 }
 
 void drawCartonLabel() {
@@ -562,7 +651,7 @@ void Camera::fit(const Simulation& simulation, int width, int height) {
 }
 
 void drawScene(int width, int height, const Simulation& simulation, std::optional<PieceId> selected,
-               const Camera& camera, const Light& light) {
+               const Camera& camera, const Light& light, bool shadowsEnabled) {
     if (width <= 0 || height <= 0) return;
     glViewport(0,0,width,height);
     glClearColor(.882f,.906f,.906f,1);
@@ -593,6 +682,7 @@ void drawScene(int width, int height, const Simulation& simulation, std::optiona
     configureLight(light);
     applyFinish(Finish::Matte);
     drawConveyor();
+    if (shadowsEnabled) drawBeltShadows(simulation, light);
     glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE); // 导入的开放三角面也能从背面受光。
     for (const Workpiece& piece : simulation.pieces) {
         glPushMatrix();
