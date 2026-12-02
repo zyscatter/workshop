@@ -1,0 +1,15 @@
+# Hand-authored wedge. Its local origin is intentionally off-centre.
+# The floor is y=0.35 before import. The tall edge lies at x=-0.30.
+o Wedge
+v -0.30 0.35 -0.45
+v  1.15 0.35 -0.45
+v -0.30 1.35 -0.45
+v -0.30 0.35  0.45
+v  1.15 0.35  0.45
+v -0.30 1.35  0.45
+
+f 1 3 2
+f 4 5 6
+f 1 2 5 4
+f 2 3 6 5
+f 3 1 4 6

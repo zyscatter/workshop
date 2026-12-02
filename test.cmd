@@ -18,13 +18,23 @@ if not exist "build\" goto finish
 call :testStep 1
 set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
-call :testStep 2 src\scene.cpp -lopengl32
+set "scene=src\scene.cpp src\texture.cpp -lopengl32 -lgdi32"
+call :testStep 2 "%scene%"
 set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
-call :testStep 3 src\scene.cpp -lopengl32
+call :testStep 3 "%scene%"
 set "result=%errorlevel%"
 if not "%result%"=="0" goto finish
-call :testStep 4 src\scene.cpp -lopengl32
+call :testStep 4 "%scene%"
+set "result=%errorlevel%"
+if not "%result%"=="0" goto finish
+call :testStep 5 "%scene%"
+set "result=%errorlevel%"
+if not "%result%"=="0" goto finish
+call :testStep 6 "src\tests\step6_model.cpp src\tests\step6_obj.cpp src\tests\step6_scene.cpp src\obj.cpp %scene%"
+set "result=%errorlevel%"
+if not "%result%"=="0" goto finish
+call :testStep 7 "src\tests\step7_scene.cpp src\tests\step7_texture.cpp src\tests\step7_bmp.cpp src\viewport_bmp.cpp src\obj.cpp %scene%"
 set "result=%errorlevel%"
 
 :finish
@@ -34,7 +44,7 @@ exit /b %result%
 :testStep
 echo Building step %1 tests...
 g++.exe -std=c++17 -O2 -Wall -Wextra -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
-    -static -Isrc -o build\Step%1Tests.exe src\tests\step%1.cpp %2 %3
+    -static -Isrc -o build\Step%1Tests.exe src\tests\step%1.cpp %~2
 set "result=%errorlevel%"
 if not "%result%"=="0" (
     echo Step %1 test build failed with exit code %result%.

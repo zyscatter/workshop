@@ -1,8 +1,11 @@
 #pragma once
 
+#include "appearance.h"
+#include "mesh.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -10,16 +13,12 @@
 namespace workshop {
 
 inline constexpr double beltHalfLength = 5.0;
-inline constexpr double boxHalfLength = 0.5;
-inline constexpr double boxHalfWidth = 0.44;
-inline constexpr double cylinderRadius = 0.40;
 inline constexpr double travelLimit = beltHalfLength - boxHalfLength;
 inline constexpr double beltSpeed = 1.0;  // 每秒沿 X 轴前进的场景单位数
 inline constexpr double editStep = 0.25;
 inline constexpr double positionTolerance = 1e-12;
 
 enum class Mode { Editing, Running, Paused };
-enum class Shape { Carton, Cylinder };
 enum class TransformResult { Applied, Unchanged, OutOfBounds };
 using PieceId = unsigned int;
 
@@ -41,8 +40,11 @@ inline YRotation yRotation(int angleDegrees) {
     return {std::cos(radians), std::sin(radians)};
 }
 
-inline constexpr double halfLength(Shape shape) {
-    return shape == Shape::Carton ? boxHalfLength : cylinderRadius;
+inline std::array<double, 3> transformMeshVertex(const std::array<double, 3>& vertex,
+                                                  double lengthScale, YRotation rotation) {
+    const double x = vertex[0] * lengthScale;
+    return {x * rotation.cosine + vertex[2] * rotation.sine, vertex[1],
+            -x * rotation.sine + vertex[2] * rotation.cosine};
 }
 
 struct Workpiece {
@@ -52,21 +54,46 @@ struct Workpiece {
     double currentX = startX;  // 绘图使用这个位置，R 将它恢复为 startX。
     double lengthScale = 1.0;  // 只改变工件本地 X 方向的长度。
     int angleDegrees = 0;      // OpenGL 绕竖直 +Y 轴的角度，范围 0..345。
+    std::shared_ptr<const Mesh> importedGeometry{};
+    Appearance appearance{};
+
+    const Mesh& geometry() const {
+        if (shape == Shape::Cylinder) return cylinderMeshForPose(lengthScale, angleDegrees);
+        return importedGeometry ? *importedGeometry : primitiveMesh(shape);
+    }
+
+    std::array<double, 3> transformedVertex(const std::array<double, 3>& vertex) const {
+        return transformMeshVertex(vertex, lengthScale, yRotation(angleDegrees));
+    }
+
+    // 相对工件原点的左右端点。导入物体的原点甚至可以在轮廓之外。
+    std::pair<double, double> xOffsets() const {
+        const auto rotation = yRotation(angleDegrees);
+        if (shape == Shape::Cylinder) {
+            // 老版圆柱一直以解析椭圆停止，保持既有停带坐标的精度。
+            const double radius = lengthScale == 1.0 ? cylinderRadius :
+                std::hypot(cylinderRadius * lengthScale * rotation.cosine, cylinderRadius * rotation.sine);
+            return {-radius, radius};
+        }
+        const auto& vertices = geometry().vertices;
+        if (vertices.empty()) return {0, 0};
+        double left = transformMeshVertex(vertices.front(), lengthScale, rotation)[0];
+        double right = left;
+        for (const auto& vertex : vertices) {
+            const double x = transformMeshVertex(vertex, lengthScale, rotation)[0];
+            left = std::min(left, x);
+            right = std::max(right, x);
+        }
+        return {left, right};
+    }
 
     double halfExtentX() const {
-        if (shape == Shape::Cylinder && lengthScale == 1.0) return cylinderRadius;
-        const auto rotation = yRotation(angleDegrees);
-        const double x = halfLength(shape) * lengthScale * std::abs(rotation.cosine);
-        if (shape == Shape::Carton) {
-            // 矩形最远的角点同时贡献 X、Z 两条半边的投影。
-            return x + boxHalfWidth * std::abs(rotation.sine);
-        }
-        // 椭圆在世界 X 上的投影半宽，由它的两条半轴共同决定。
-        return std::hypot(x, cylinderRadius * rotation.sine);
+        const auto [left, right] = xOffsets();
+        return (right - left) / 2.0;
     }
 
     double centerLimit() const {
-        return beltHalfLength - halfExtentX();
+        return beltHalfLength - xOffsets().second;
     }
 
     double remainingTravel() const {
@@ -88,14 +115,23 @@ struct Simulation {
         return index == pieces.size() ? nullptr : &pieces[index];
     }
 
+    bool setAppearance(PieceId id, const Appearance& appearance) {
+        const auto index = indexOf(id);
+        if (index == pieces.size()) return false;
+        pieces[index].appearance = appearance;
+        return true;
+    }
+
     std::optional<PieceId> addPiece(Shape shape) {
-        if (mode != Mode::Editing || nextId == 0) return std::nullopt;
-        const auto x = findFreeStart(shape);
-        if (!x) return std::nullopt;
-        const PieceId id = nextId;
-        pieces.push_back({id, shape, *x});
-        ++nextId;
-        return id;
+        if (shape == Shape::Imported) return std::nullopt;
+        return insertPiece({nextId, shape, 0});
+    }
+
+    std::optional<PieceId> addImported(Mesh mesh) {
+        if (mode != Mode::Editing || mesh.vertices.empty() || mesh.triangles.empty()) return std::nullopt;
+        Workpiece item{nextId, Shape::Imported, 0};
+        item.importedGeometry = std::make_shared<const Mesh>(std::move(mesh));
+        return insertPiece(std::move(item));
     }
 
     bool removePiece(PieceId id) {
@@ -109,15 +145,17 @@ struct Simulation {
         const auto index = indexOf(id);
         if (mode != Mode::Editing || index == pieces.size()) return;
         auto& item = pieces[index];
-        const double limit = item.centerLimit();
+        const auto [left, right] = item.xOffsets();
+        const double minStart = -beltHalfLength - left;
+        const double maxStart = std::max(minStart, beltHalfLength - right);
         double next = item.startX + delta;
-        // 从变形后的任一端点向内按一下，回到严格位于端点内的最近刻度。
-        if (std::abs(std::abs(item.startX) - limit) <= positionTolerance &&
-            delta == -std::copysign(editStep, item.startX)) {
-            const double mark = (std::ceil((limit - positionTolerance) / editStep) - 1) * editStep;
-            next = std::copysign(mark, item.startX);
+        // 端点处往里按一次，总是回到下一个四分之一刻度。
+        if (std::abs(item.startX - maxStart) <= positionTolerance && delta == -editStep) {
+            next = (std::ceil((maxStart - positionTolerance) / editStep) - 1) * editStep;
+        } else if (std::abs(item.startX - minStart) <= positionTolerance && delta == editStep) {
+            next = (std::floor((minStart + positionTolerance) / editStep) + 1) * editStep;
         }
-        item.startX = std::clamp(next, -limit, limit);
+        item.startX = std::clamp(next, minStart, maxStart);
         item.currentX = item.startX;
     }
 
@@ -131,7 +169,9 @@ struct Simulation {
         if (candidate.lengthScale == item.lengthScale && candidate.angleDegrees == item.angleDegrees) {
             return TransformResult::Unchanged;
         }
-        if (std::abs(candidate.startX) > candidate.centerLimit() + positionTolerance) {
+        const auto [left, right] = candidate.xOffsets();
+        if (candidate.startX + left < -beltHalfLength - positionTolerance ||
+            candidate.startX + right > beltHalfLength + positionTolerance) {
             return TransformResult::OutOfBounds;
         }
         item = candidate;
@@ -189,25 +229,35 @@ private:
         return pieces.size();
     }
 
-    std::optional<double> findFreeStart(Shape shape) const {
+    std::optional<PieceId> insertPiece(Workpiece item) {
+        if (mode != Mode::Editing || nextId == 0) return std::nullopt;
+        const auto x = findFreeStart(item);
+        if (!x) return std::nullopt;
+        item.startX = item.currentX = *x;
+        pieces.push_back(std::move(item));
+        return nextId++;
+    }
+
+    std::optional<double> findFreeStart(const Workpiece& incoming) const {
         // 按占用区间的左端排序。仅排序副本，保留工件本身的顺序和编号。
         std::vector<std::pair<double, double>> occupied;
         occupied.reserve(pieces.size());
         for (const auto& item : pieces) {
-            const double half = item.halfExtentX();
-            occupied.emplace_back(item.startX - half, item.startX + half);
+            const auto [left, right] = item.xOffsets();
+            occupied.emplace_back(item.startX + left, item.startX + right);
         }
         std::sort(occupied.begin(), occupied.end());
 
-        const double half = halfLength(shape);
+        const auto [minX, maxX] = incoming.xOffsets();
+        const double width = maxX - minX;
         double left = -beltHalfLength;
         for (const auto& [begin, end] : occupied) {
-            if (left + 2.0 * half <= begin + positionTolerance) break;
+            if (left + width <= begin + positionTolerance) break;
             left = std::max(left, end);  // 已有工件可能相互重叠。
         }
-        if (left + 2.0 * half > beltHalfLength + positionTolerance) return std::nullopt;
-        const double center = left + half;
-        const double rightLimit = beltHalfLength - half;
+        if (left + width > beltHalfLength + positionTolerance) return std::nullopt;
+        const double center = left - minX;
+        const double rightLimit = beltHalfLength - maxX;
         return center >= rightLimit - positionTolerance ? rightLimit : center;
     }
 };
