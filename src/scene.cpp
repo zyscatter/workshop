@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "architecture.h"
 #include "shadow.h"
 #include "texture.h"
 
@@ -68,8 +69,13 @@ View projectionFor(int width, int height, double magnification) {
 
 struct Range { double low, high; };
 
-// 在相机的一根屏幕轴上，求设备与实际工件的投影区间。地面不参与取景。
-Range projectedRange(const Simulation& simulation, const Vec3& axis) {
+std::optional<WallParts> sceneWallParts(const WorkshopWall* wall) {
+    if (wall) return wallParts(*wall);
+    return std::nullopt;
+}
+
+// 沿屏幕或深度轴计算设备、工件与当前门窗实体的范围。地面不参与取景。
+Range projectedRange(const Simulation& simulation, const Vec3& axis, const std::optional<WallParts>& parts) {
     constexpr double equipmentMidY = beltArrowY / 2.0;
     const double equipmentCenter = equipmentMidY * axis[1];
     // 包住两端滚筒、转轴和支脚的设备边界。
@@ -94,6 +100,19 @@ Range projectedRange(const Simulation& simulation, const Vec3& axis) {
                 range.low = std::min(range.low, position);
                 range.high = std::max(range.high, position);
             }
+        }
+    }
+    if (parts) {
+        for (const WallPart& part : *parts) {
+            // 线性投影在盒子上沿各轴独立取最小/最大值，包含打开后伸向走道的门扇。
+            double low = 0, high = 0;
+            for (int i = 0; i < 3; ++i) {
+                const double a = part.low[i] * axis[i], b = part.high[i] * axis[i];
+                low += std::min(a,b);
+                high += std::max(a,b);
+            }
+            range.low = std::min(range.low,low);
+            range.high = std::max(range.high,high);
         }
     }
     return range;
@@ -167,6 +186,20 @@ void cuboid(double x0, double y0, double z0, double x1, double y1, double z1, Co
     glNormal3d(0,-1,0);
     glVertex3d(x0,y0,z0); glVertex3d(x1,y0,z0); glVertex3d(x1,y0,z1); glVertex3d(x0,y0,z1);
     glEnd();
+}
+
+void drawWorkshopWall(const WallParts& parts) {
+    for (const WallPart& part : parts) {
+        Color color{};
+        switch (part.material) {
+            case WallMaterial::Plaster: color = {219,213,195}; break;
+            case WallMaterial::Frame:   color = {58,79,82}; break;
+            case WallMaterial::Door:    color = {56,111,116}; break;
+            case WallMaterial::Panel:   color = {87,144,144}; break;
+            case WallMaterial::Metal:   color = {192,153,85}; break;
+        }
+        cuboid(part.low[0],part.low[1],part.low[2],part.high[0],part.high[1],part.high[2],color);
+    }
 }
 
 void flatRect(double x0, double z0, double x1, double z1, double y, Color color) {
@@ -633,11 +666,12 @@ void Camera::zoomAt(double wheelSteps, int x, int y, int width, int height) {
         width, height);
 }
 
-void Camera::fit(const Simulation& simulation, int width, int height) {
+void Camera::fit(const Simulation& simulation, int width, int height, const WorkshopWall* wall) {
     if (width <= 0 || height <= 0) return;
     const Basis basis = basisFor(*this);
-    const Range x = projectedRange(simulation, basis.right);
-    const Range y = projectedRange(simulation, basis.up);
+    const auto parts = sceneWallParts(wall);
+    const Range x = projectedRange(simulation, basis.right, parts);
+    const Range y = projectedRange(simulation, basis.up, parts);
     const View base = projectionFor(width, height, 1.0);
     constexpr double margin = 1.12;
     magnification = std::min(2 * base.halfWidth / (x.high - x.low),
@@ -651,7 +685,7 @@ void Camera::fit(const Simulation& simulation, int width, int height) {
 }
 
 void drawScene(int width, int height, const Simulation& simulation, std::optional<PieceId> selected,
-               const Camera& camera, const Light& light, bool shadowsEnabled) {
+               const Camera& camera, const Light& light, bool shadowsEnabled, const WorkshopWall* wall) {
     if (width <= 0 || height <= 0) return;
     glViewport(0,0,width,height);
     glClearColor(.882f,.906f,.906f,1);
@@ -660,7 +694,8 @@ void drawScene(int width, int height, const Simulation& simulation, std::optiona
     glDepthFunc(GL_LESS);  // 表面等深时，保留先绘制的工件。
     const Basis basis = basisFor(camera);
     const View view = projectionFor(width,height,camera.magnification);
-    const Range depth = projectedRange(simulation, basis.eye);
+    const auto parts = sceneWallParts(wall);
+    const Range depth = projectedRange(simulation, basis.eye, parts);
     const double front = std::max(eyeDistance, depth.high + 2);
     const double back = std::min(-eyeDistance, depth.low - 2);
     glMatrixMode(GL_PROJECTION);
@@ -681,6 +716,7 @@ void drawScene(int width, int height, const Simulation& simulation, std::optiona
     drawFloor();
     configureLight(light);
     applyFinish(Finish::Matte);
+    if (parts) drawWorkshopWall(*parts);
     drawConveyor();
     if (shadowsEnabled) drawBeltShadows(simulation, light);
     glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE); // 导入的开放三角面也能从背面受光。
@@ -714,11 +750,12 @@ void drawScene(int width, int height, const Simulation& simulation, std::optiona
 }
 
 std::optional<PieceId> pickWorkpiece(int width, int height, int mouseX, int mouseY,
-                                     const Simulation& simulation, const Camera& camera) {
+                                     const Simulation& simulation, const Camera& camera, const WorkshopWall* wall) {
     if (mouseX < 0 || mouseX >= width || mouseY < 0 || mouseY >= height) return std::nullopt;
     const Basis basis = basisFor(camera);
     const View view = projectionFor(width,height,camera.magnification);
-    const double front = std::max(eyeDistance, projectedRange(simulation, basis.eye).high + 2);
+    const auto parts = sceneWallParts(wall);
+    const double front = std::max(eyeDistance, projectedRange(simulation, basis.eye, parts).high + 2);
     const double horizontal = dot(camera.target, basis.right)
                             + (2 * (mouseX+.5) / width - 1) * view.halfWidth;
     const double vertical = dot(camera.target, basis.up)
@@ -729,8 +766,9 @@ std::optional<PieceId> pickWorkpiece(int width, int height, int mouseX, int mous
                      + front * basis.eye[axis];
     }
     std::optional<PieceId> closest;
-    double nearest = miss;
     const Vec3 direction{-basis.eye[0], -basis.eye[1], -basis.eye[2]};
+    // 与先画墙的深度测试一致，仅允许位于最近建筑表面前方的工件取得选择。
+    double nearest = parts ? wallHitDistance(*parts,origin,direction) : miss;
     for (const Workpiece& piece : simulation.pieces) {
         const Vec3 relativeOrigin{origin[0] - piece.currentX, origin[1] - beltTop, origin[2]};
         // 局部方向保留缩放后的长度，交点参数仍是原世界射线上的距离，可跨工件比较。

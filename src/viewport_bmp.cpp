@@ -122,7 +122,7 @@ bool readViewportBackBuffer(int width, int height, ViewportImage& out, std::wstr
 
 bool captureViewportImage(int width, int height, const Simulation& simulation,
                           std::optional<PieceId> selected, const Camera& camera, const Light& light,
-                          ViewportImage& out, std::wstring& error) {
+                          ViewportImage& out, std::wstring& error, const WorkshopWall* wall) {
     DWORD stride, bytes;
     if (!bitmapLayout(width, height, stride, bytes)) {
         error = L"三维视口尺寸无法保存为 BMP";
@@ -133,7 +133,7 @@ bool captureViewportImage(int width, int height, const Simulation& simulation,
         error = L"无法为视口截图创建 OpenGL 绘图环境";
         return false;
     }
-    drawScene(width, height, simulation, selected, camera, light);
+    drawScene(width, height, simulation, selected, camera, light, true, wall);
     return readViewportPixels(width, height, GL_FRONT, out, error);
 }
 

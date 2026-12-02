@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 
+#include "architecture.h"
 #include "obj.h"
 #include "scene.h"
 #include "simulation.h"
@@ -45,10 +46,11 @@ enum ViewCommand : UINT {
     LightZMinus, LightZPlus, LightDimmer, LightBrighter, LightReset, LightReadout,
     ChooseBaseColor = 140, DefaultBaseColor, FinishMatte, FinishGlossy,
     PatternNone, PatternStripes, PatternChecker, FewerRepeats, MoreRepeats, RepeatReadout,
-    SavePicture = 160
+    SavePicture = 160, OpenDoor = 170, CloseDoor
 };
 
 workshop::Simulation simulation;
+workshop::WorkshopWall wall;
 workshop::Camera camera;
 workshop::Light light;
 std::optional<PieceId> selected;
@@ -163,7 +165,8 @@ bool installMenus(HWND window) {
     HMENU file = appendPopup(bar, L"模型文件(&M)");
     HMENU lighting = appendPopup(bar, L"灯光(&L)");
     HMENU appearance = appendPopup(bar, L"工件外观(&P)");
-    bool ok = add && file && lighting && appearance;
+    HMENU workshopMenu = appendPopup(bar, L"车间(&W)");
+    bool ok = add && file && lighting && appearance && workshopMenu;
     for (UINT i = 0; ok && i < std::size(primitiveChoices); ++i) {
         ok = AppendMenuW(add, MF_STRING, firstShapeCommand + i, primitiveChoices[i].name);
     }
@@ -182,7 +185,9 @@ bool installMenus(HWND window) {
     };
     for (const auto& entry : lights) ok = ok && AppendMenuW(lighting, MF_STRING, entry.id, entry.title);
     for (const auto& entry : finishes) ok = ok && AppendMenuW(appearance, MF_STRING, entry.id, entry.title);
-    if (ok && AppendMenuW(bar, MF_STRING, SavePicture, L"保存画面(&S)…") &&
+    if (ok && AppendMenuW(workshopMenu, MF_STRING, OpenDoor, L"开门") &&
+        AppendMenuW(workshopMenu, MF_STRING, CloseDoor, L"关门") &&
+        AppendMenuW(bar, MF_STRING, SavePicture, L"保存画面(&S)…") &&
         AppendMenuW(file, MF_STRING, importCommand, L"导入 OBJ…") &&
         AppendMenuW(file, MF_STRING, exportCommand, L"导出选中工件…") && SetMenu(window, bar)) {
         return true;
@@ -192,6 +197,8 @@ bool installMenus(HWND window) {
 }
 
 void updateMenus(HMENU bar) {
+    CheckMenuRadioItem(GetSubMenu(bar, 4), OpenDoor, CloseDoor,
+                       wall.door == workshop::DoorState::Open ? OpenDoor : CloseDoor, MF_BYCOMMAND);
     const bool editing = simulation.mode == Mode::Editing;
     for (UINT i = 0; i < std::size(primitiveChoices); ++i) {
         EnableMenuItem(GetSubMenu(bar, 0), firstShapeCommand + i, editing ? MF_ENABLED : MF_GRAYED);
@@ -369,7 +376,7 @@ void printViewport(HWND view, HDC target) {
     workshop::ViewportImage image;
     std::wstring error;
     if (target && workshop::captureViewportImage(client.right, client.bottom, simulation, selected,
-                                                 camera, light, image, error)) {
+                                                 camera, light, image, error, &wall)) {
         workshop::paintViewportImage(target, image);
     }
 }
@@ -410,7 +417,7 @@ void savePicture(HWND window) {
         return;
     }
     advanceToNow();
-    workshop::drawScene(size.right, size.bottom, simulation, selected, camera, light);
+    workshop::drawScene(size.right, size.bottom, simulation, selected, camera, light, true, &wall);
     const bool captured = workshop::readViewportBackBuffer(size.right, size.bottom, frame, error);
     SwapBuffers(ui.dc);
     refreshDisplay();
@@ -443,7 +450,7 @@ void handleKey(WPARAM key, bool repeated) {
         if (!repeated) {
             RECT client{};
             GetClientRect(ui.view, &client);
-            camera.fit(simulation, client.right, client.bottom);
+            camera.fit(simulation, client.right, client.bottom, &wall);
             InvalidateRect(ui.view, nullptr, FALSE);
         }
         return;
@@ -508,7 +515,7 @@ LRESULT CALLBACK viewportProc(HWND view, UINT message, WPARAM wParam, LPARAM lPa
         BeginPaint(view, &paint);
         GetClientRect(view, &client);
         if (ui.context && client.right > 0 && client.bottom > 0) {
-            workshop::drawScene(client.right, client.bottom, simulation, selected, camera, light);
+            workshop::drawScene(client.right, client.bottom, simulation, selected, camera, light, true, &wall);
             SwapBuffers(ui.dc);
         }
         EndPaint(view, &paint);
@@ -564,7 +571,7 @@ LRESULT CALLBACK viewportProc(HWND view, UINT message, WPARAM wParam, LPARAM lPa
         GetClientRect(view, &client);
         editNotice = EditNotice::None;
         selected = workshop::pickWorkpiece(client.right, client.bottom,
-                                           GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), simulation, camera);
+                                           GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), simulation, camera, &wall);
         refreshDisplay();
         return 0;
     case WM_MOUSEWHEEL:
@@ -608,6 +615,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_COMMAND: {
         const UINT id = LOWORD(wParam);
         if (id == SavePicture) { savePicture(window); return 0; }
+        if (id == OpenDoor || id == CloseDoor) {
+            wall.door = id == OpenDoor ? workshop::DoorState::Open : workshop::DoorState::Closed;
+            refreshDisplay();
+            return 0;
+        }
         if (id >= LightLeft && id <= LightReset) { changeLight(id); return 0; }
         if (id >= ChooseBaseColor && id <= MoreRepeats) { changeAppearance(window, id); return 0; }
         if (simulation.mode != Mode::Editing) return 0;
@@ -681,7 +693,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     const int width = std::min(px(1040), static_cast<int>(workArea.right - workArea.left));
     const int height = std::min(px(690), static_cast<int>(workArea.bottom - workArea.top));
-    HWND window = CreateWindowExW(0, mainClass, L"车间模拟 · 第八步",
+    HWND window = CreateWindowExW(0, mainClass, L"车间模拟 · 第九步",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         workArea.left + (workArea.right - workArea.left - width) / 2,
         workArea.top + (workArea.bottom - workArea.top - height) / 2,

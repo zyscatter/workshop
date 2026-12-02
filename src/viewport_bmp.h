@@ -21,7 +21,7 @@ struct ViewportImage {
 bool readViewportBackBuffer(int width, int height, ViewportImage& out, std::wstring& error);
 bool captureViewportImage(int width, int height, const Simulation& simulation,
                           std::optional<PieceId> selected, const Camera& camera, const Light& light,
-                          ViewportImage& out, std::wstring& error);
+                          ViewportImage& out, std::wstring& error, const WorkshopWall* wall = nullptr);
 bool saveViewportBmp(const std::filesystem::path& path, const ViewportImage& image,
                      std::wstring& error);
 void paintViewportImage(HDC target, const ViewportImage& image);

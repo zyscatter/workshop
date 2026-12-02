@@ -63,8 +63,8 @@ struct Frame {
     std::array<double, 16> model{}, projection{};
 
     Frame(const Simulation& s, const Camera& c, int w = width, int h = height,
-          std::optional<PieceId> selected = std::nullopt) : w(w), h(h) {
-        workshop::drawScene(w, h, s, selected, c);
+          std::optional<PieceId> selected = std::nullopt, const WorkshopWall* wall = nullptr) : w(w), h(h) {
+        workshop::drawScene(w, h, s, selected, c, {}, true, wall);
         glGetDoublev(GL_MODELVIEW_MATRIX, model.data());
         glGetDoublev(GL_PROJECTION_MATRIX, projection.data());
     }
